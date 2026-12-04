@@ -86,15 +86,18 @@ class WatchdogTests(unittest.TestCase):
         with mock.patch.object(qwen, "emit"):
             conn = qwen.QwenASRStreamConnection(args, "test-key")
         conn.last_result_monotonic = 100.0
-        with mock.patch.object(qwen, "emit"):
+        # Pin the clock: the worker stores time.monotonic(), whose origin differs
+        # by platform (process start on some builds, boot time on others), so an
+        # absolute assertion like "> 100.0" only holds on some machines.
+        with mock.patch.object(qwen, "emit"), mock.patch.object(qwen.time, "monotonic", return_value=150.0):
             conn._emit_result({"payload": {"output": {"sentence": {
                 "heartbeat": True, "text": "", "sentence_end": False}}}})
         self.assertEqual(conn.last_result_monotonic, 100.0)
-        with mock.patch.object(qwen, "emit"):
+        with mock.patch.object(qwen, "emit"), mock.patch.object(qwen.time, "monotonic", return_value=200.0):
             conn._emit_result({"payload": {"output": {"sentence": {
                 "heartbeat": False, "text": "こんにちは", "sentence_end": False,
                 "begin_time": 0, "end_time": 1000}}}})
-        self.assertGreater(conn.last_result_monotonic, 100.0)
+        self.assertEqual(conn.last_result_monotonic, 200.0)
 
 
 if __name__ == "__main__":

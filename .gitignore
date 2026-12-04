@@ -4,6 +4,7 @@ __pycache__/
 .packenv/
 .packenv311/
 .whisperenv/
+.venv/
 build/
 dist/
 

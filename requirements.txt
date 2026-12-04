@@ -1,0 +1,15 @@
+# 依赖总入口（实时链路 / 云端路径）。
+#
+# 两栏说明：
+#   * 云端路径必需（默认 paraformer-mt、qwen3.x-live、gummy）：见 requirements-cloud.txt，
+#     只有 certifi 与 websocket-client 两个第三方包，其余全部是 Python 标准库。
+#   * 只有本地模型路径才需要（FunASR streaming/sensevoice、本地 Qwen 翻译、Nemotron）：
+#     见 requirements-local.txt。体积大（torch / transformers / funasr），磁盘紧张时不装。
+#
+# 用法（仓库内 venv，已加入 .gitignore）：
+#   python3 -m venv .venv
+#   .venv/bin/python -m pip install -r requirements.txt
+#
+# requirements-cloud.txt 仍是权威清单：CI（.github/workflows/tests.yml）与
+# build_exe.ps1 直接用它，本文件只做统一入口，避免两处清单漂移。
+-r requirements-cloud.txt

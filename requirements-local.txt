@@ -1,0 +1,22 @@
+# 只有本地模型路径才需要的依赖。云端路径（paraformer-mt / qwen3.x-live / gummy）不需要这些。
+#
+# 未在本机验证：当前开发机是 macOS（Python 3.9.6），剩余磁盘约 1.6GB，装不下 torch，
+# 也没有在 Windows 真机上复核。下面的包名来自仓库代码里的实际 import；版本没有钉死，
+# 真实版本以 Windows 开发机的 Conda 环境（LIVE_INTERPRETER_ENV / FUNASR_ROOT）为准。
+
+# 本地 ASR：FunASR 的 paraformer-zh-streaming / SenseVoiceSmall（live_interpreter.py 的 AsrEngine）
+funasr
+
+# 本地翻译：Qwen2.5-3B-Instruct-GPTQ-Int4（live_interpreter.py 的 QWEN_MODEL）
+# from_pretrained(device_map=...) 需要 accelerate
+torch
+transformers
+accelerate
+
+# Nemotron ASR worker（nemotron_asr_worker.py）共用上面的 torch / transformers
+numpy
+
+# 离线工具，不属于实时链路，只在跑 SRT / 切片脚本时需要
+rapidfuzz        # align_bilingual_srt.py 的编辑距离对齐
+whisperx         # make_ui_forced_lyrics_srt.py、transcribe_singing_no_vad.py
+faster-whisper   # transcribe_singing_no_vad.py
