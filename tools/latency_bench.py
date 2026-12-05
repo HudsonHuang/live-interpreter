@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 DEFAULT_REPORT = Path("runtime/latency_report.json")
-SCHEMA = "livetrans-latency/1"
+SCHEMA = "livetrans-latency/2"
 SAMPLE_RATE = 16_000
 BYTES_PER_SAMPLE = 2
 
@@ -73,6 +73,8 @@ SEMANTICS: Dict[str, str] = {
     "display_ms": "译文就绪 → 下一个显示刷新 tick 真正可见（默认 200ms，对齐 live_interpreter.py:1133）",
     "e2e_ms": "audio_end → 译文字幕可见，即用户感知的端到端延迟",
     "first_text_after_start_ms": "句子第一帧注入 → 首条文字（部分结果或最终结果）可见",
+    "clock": "计时用注入的单调高精度时钟（默认 time.perf_counter，Windows 为 QPC）；不用 time.monotonic，后者在 Windows 上是 15.6ms 粒度的 GetTickCount64",
+    "clock_resolution": "provenance.clock 记录声明分辨率与实测最小增量；低于该精度的差值不可信，会量化成 0 或一个 tick",
     "percentile": "nearest-rank：排序后 index = ceil(p/100*n)-1，夹在 [0,n-1]",
     "jitter": "seed 固定的均匀分布 [0, jitter_ms]，同一 seed 可复现",
     "limits": "fake 后端不产生真实模型延迟，数字只验证测量链路与口径；云端真实数字等 key 到位后再测",
@@ -83,10 +85,93 @@ SEMANTICS: Dict[str, str] = {
 # scheduling
 
 
-class Scheduler:
-    """Single-threaded timer queue on the real monotonic clock."""
+class Clock:
+    """Injectable monotonic clock. Default is time.perf_counter (QPC on Windows).
 
-    def __init__(self) -> None:
+    time.monotonic() is NOT used for measurement: on Windows it is backed by
+    GetTickCount64 with a ~15.6 ms granularity, which is coarser than the stage
+    latencies this harness reports.
+    """
+
+    name = "time.perf_counter"
+    _clock_info_name = "perf_counter"
+
+    def now(self) -> float:
+        return time.perf_counter()
+
+    def wait_until(self, when: float) -> None:
+        delay = when - self.now()
+        if delay > 0:
+            time.sleep(delay)
+
+    def declared_resolution_ms(self) -> Optional[float]:
+        info = time.get_clock_info(self._clock_info_name)
+        return None if info.resolution is None else float(info.resolution) * 1000.0
+
+    def measured_resolution_ms(self) -> Optional[float]:
+        return measure_min_increment_ms(self.now)
+
+
+class VirtualClock(Clock):
+    """Deterministic clock for tests: waiting jumps straight to the target time."""
+
+    name = "virtual"
+
+    def __init__(self, start: float = 0.0) -> None:
+        self._current = start
+
+    def now(self) -> float:
+        return self._current
+
+    def wait_until(self, when: float) -> None:
+        self._current = max(self._current, when)
+
+    def declared_resolution_ms(self) -> Optional[float]:
+        return 0.0
+
+    def measured_resolution_ms(self) -> Optional[float]:
+        return 0.0
+
+
+class CoarseClock(Clock):
+    """Real time quantised to a fixed step, to model e.g. the 15.6 ms Windows tick."""
+
+    name = "coarse"
+
+    def __init__(self, quantum_ms: float = 15.6, base: Optional[Callable[[], float]] = None) -> None:
+        self.quantum_s = float(quantum_ms) / 1000.0
+        self._base = base or time.perf_counter
+        self._origin = self._base()
+
+    def now(self) -> float:
+        elapsed = self._base() - self._origin
+        return self._origin + math.floor(elapsed / self.quantum_s) * self.quantum_s
+
+    def declared_resolution_ms(self) -> Optional[float]:
+        return self.quantum_s * 1000.0
+
+    def measured_resolution_ms(self) -> Optional[float]:
+        return measure_min_increment_ms(self.now)
+
+
+def measure_min_increment_ms(now: Callable[[], float], samples: int = 2000) -> Optional[float]:
+    """Smallest non-zero step observed on the clock, in ms (None if never advanced)."""
+    best: Optional[float] = None
+    previous = now()
+    for _ in range(samples):
+        current = now()
+        if current > previous:
+            delta = current - previous
+            best = delta if best is None else min(best, delta)
+            previous = current
+    return None if best is None else best * 1000.0
+
+
+class Scheduler:
+    """Single-threaded timer queue on an injectable monotonic clock."""
+
+    def __init__(self, clock: Clock) -> None:
+        self.clock = clock
         self._heap: List[Tuple[float, int, Callable[[], None]]] = []
         self._seq = 0
 
@@ -95,14 +180,12 @@ class Scheduler:
         heapq.heappush(self._heap, (when, self._seq, callback))
 
     def after(self, delay_s: float, callback: Callable[[], None]) -> None:
-        self.at(time.monotonic() + max(0.0, delay_s), callback)
+        self.at(self.clock.now() + max(0.0, delay_s), callback)
 
     def run(self) -> None:
         while self._heap:
             when, _, callback = self._heap[0]
-            delay = when - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
+            self.clock.wait_until(when)
             heapq.heappop(self._heap)
             callback()
 
@@ -265,6 +348,11 @@ def _round(value: Optional[float]) -> Optional[float]:
     return None if value is None else round(float(value), 3)
 
 
+def _resolution(value: Optional[float]) -> Optional[float]:
+    """Clock resolutions are sub-microsecond; keep enough digits to stay readable."""
+    return None if value is None else round(float(value), 6)
+
+
 def percentile(values: Sequence[float], p: float) -> Optional[float]:
     """Nearest-rank percentile: sorted index = ceil(p/100*n)-1, clamped."""
     if not values:
@@ -348,9 +436,9 @@ def injected_frames(config: BenchConfig, sentences: Sequence[Sentence]) -> int:
 # run
 
 
-def run_once(config: BenchConfig, asr: object, translator: object) -> Dict[str, object]:
-    origin = time.monotonic()
-    schedule = Scheduler()
+def run_once(config: BenchConfig, asr: object, translator: object, clock: Clock) -> Dict[str, object]:
+    origin = clock.now()
+    schedule = Scheduler(clock)
     sentences = build_sentences(config)
     times = {
         sentence.index: SentenceTimes(index=sentence.index, source=sentence.source, start_ms=sentence.start_ms)
@@ -366,10 +454,10 @@ def run_once(config: BenchConfig, asr: object, translator: object) -> Dict[str, 
         return origin + max(0, steps) * tick_s
 
     def show(sentence: Sentence, kind: str) -> None:
-        slot = next_tick(time.monotonic())
+        slot = next_tick(clock.now())
 
         def reveal() -> None:
-            now = time.monotonic()
+            now = clock.now()
             row = times[sentence.index]
             visible_ms = (now - origin) * 1000.0
             if kind == "first":
@@ -378,28 +466,28 @@ def run_once(config: BenchConfig, asr: object, translator: object) -> Dict[str, 
                     row.first_text_after_start_ms = visible_ms - row.start_ms
             else:
                 row.visible_ms = visible_ms
-                row.display_ms = visible_ms - (row.mt_done_ms or visible_ms)
+                row.display_ms = visible_ms - (visible_ms if row.mt_done_ms is None else row.mt_done_ms)
                 row.e2e_ms = visible_ms - row.audio_end_ms
 
         schedule.at(slot, reveal)
 
     def start_asr(sentence: Sentence) -> None:
         row = times[sentence.index]
-        row.audio_end_ms = (time.monotonic() - origin) * 1000.0
+        row.audio_end_ms = (clock.now() - origin) * 1000.0
 
         def on_partial(st: Sentence, text: str) -> None:
             show(st, "first")
 
         def on_final(st: Sentence, text: str) -> None:
-            now_ms = (time.monotonic() - origin) * 1000.0
+            now_ms = (clock.now() - origin) * 1000.0
             row.asr_final_ms = now_ms
             row.asr_ms = now_ms - row.audio_end_ms
 
             def on_done(done: Sentence, translated: str) -> None:
-                done_ms = (time.monotonic() - origin) * 1000.0
+                done_ms = (clock.now() - origin) * 1000.0
                 row.translation = translated
                 row.mt_done_ms = done_ms
-                row.mt_ms = done_ms - (row.asr_final_ms or done_ms)
+                row.mt_ms = done_ms - (done_ms if row.asr_final_ms is None else row.asr_final_ms)
                 show(done, "final")
 
             translator.translate(st, text, schedule, on_done)
@@ -428,27 +516,46 @@ def run_once(config: BenchConfig, asr: object, translator: object) -> Dict[str, 
     }
 
 
-def run_bench(config: BenchConfig) -> Dict[str, object]:
+def run_bench(config: BenchConfig, clock: Optional[Clock] = None) -> Dict[str, object]:
+    clock = clock or Clock()
     if config.backend == "fake":
         asr: object = FakeAsrBackend(config)
         translator: object = FakeTranslator(config)
-        provenance = {
-            "backends": "fake (simulated latency)",
-            "clock": "wall clock (time.monotonic)",
-            "valid_for": "harness/report validation only; NOT a cloud model latency measurement",
-        }
+        valid_for = "harness/report validation only; NOT a cloud model latency measurement"
+        backends = "fake (simulated latency)"
     elif config.backend == "cloud":
         stub = CloudBackendStub(config)  # raises BackendNotReady until wired
         asr = stub
         translator = stub
-        provenance = {"backends": "cloud", "clock": "wall clock (time.monotonic)", "valid_for": "real"}
+        valid_for = "real"
+        backends = "cloud"
     else:  # pragma: no cover - argparse restricts the value
         raise BackendNotReady(f"unknown backend: {config.backend}")
+
+    declared = clock.declared_resolution_ms()
+    measured = clock.measured_resolution_ms()
+    provenance = {
+        "backends": backends,
+        "clock": {
+            "name": clock.name,
+            "declared_resolution_ms": _resolution(declared),
+            "measured_min_increment_ms": _resolution(measured),
+            "note": (
+                "stage durations are measured with this clock; anything smaller than its "
+                "resolution is not resolvable and may quantise to 0 or one tick"
+            ),
+            "precision_limited": bool(
+                (declared is not None and declared >= 1.0)
+                or (measured is not None and measured >= 1.0)
+            ),
+        },
+        "valid_for": valid_for,
+    }
 
     runs: List[Dict[str, object]] = []
     pooled: List[SentenceTimes] = []
     for index in range(config.runs):
-        result = run_once(config, asr, translator)
+        result = run_once(config, asr, translator, clock)
         result["run_index"] = index
         runs.append(result)
         pooled.extend(
@@ -498,6 +605,9 @@ def print_summary(report: Dict[str, object]) -> None:
     print(f"LiveTrans latency bench — backend={config['backend']}, runs={config['runs']}, "
           f"sentences/run={config['sentences_per_run']}")
     print(f"provenance: {provenance['backends']}")
+    clock = provenance["clock"]
+    print(f"clock: {clock['name']}  declared_resolution_ms={clock['declared_resolution_ms']}  "
+          f"measured_min_increment_ms={clock['measured_min_increment_ms']}")
     for name in METRICS:
         metric = metrics[name]
         if metric["count"]:

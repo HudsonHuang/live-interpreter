@@ -1,14 +1,21 @@
 """Tests for the headless latency harness (tools/latency_bench.py).
 
-The harness is only useful if it can be checked without any cloud credential, so
-these tests pin down the percentile maths, the stage ordering, the reported
-schema/provenance and the refusal of the reserved cloud backend.
+The harness must be verifiable without a cloud credential. These tests pin the
+percentile maths, the stage arithmetic, the report schema/provenance and the
+refusal of the reserved cloud backend.
+
+Timing is injected: the VirtualClock tests assert exact stage differences, the
+real-clock tests only assert order and the e2e identity, and the coarse-clock
+test reproduces a 15.6 ms-granularity clock (the Windows tick clock that made
+the first CI run fail) to prove the harness does not produce negative or
+unordered numbers when the clock is coarser than the measured stages.
 """
 from __future__ import annotations
 
 import contextlib
 import io
 import json
+import math
 import os
 import sys
 import tempfile
@@ -65,30 +72,104 @@ class PercentileTests(unittest.TestCase):
         self.assertEqual(bench.percentile([50.0, 10.0, 30.0, 20.0, 40.0], 50), 30.0)
 
 
-class FakeRunTests(unittest.TestCase):
-    def test_stage_ordering_and_arithmetic(self) -> None:
-        report = bench.run_bench(make_config())
+class VirtualClockTests(unittest.TestCase):
+    """Deterministic clock: every stage difference is exactly the configured delay."""
+
+    def test_exact_stage_differences(self) -> None:
+        clock = bench.VirtualClock()
+        report = bench.run_bench(make_config(), clock=clock)
         rows = report["runs"][0]["sentences"]
         self.assertEqual(len(rows), 3)
-        for row in rows:
-            for key in ("audio_end_ms", "asr_final_ms", "mt_done_ms", "visible_ms", "asr_ms", "mt_ms", "display_ms", "e2e_ms"):
-                self.assertIsNotNone(row[key], key)
+        tick_s = 0.1
+        for index, row in enumerate(rows):
+            audio_end = (index + 1) * 0.3
+            asr_final = audio_end + 0.020
+            mt_done = asr_final + 0.015
+            ticks = math.ceil(mt_done / tick_s - 1e-9)
+            visible = ticks * tick_s
+            self.assertAlmostEqual(row["asr_ms"], 20.0, delta=1e-6)
+            self.assertAlmostEqual(row["mt_ms"], 15.0, delta=1e-6)
+            self.assertAlmostEqual(row["mt_done_ms"], mt_done * 1000.0, delta=1e-6)
+            self.assertAlmostEqual(row["display_ms"], (visible - mt_done) * 1000.0, delta=1e-6)
+            self.assertAlmostEqual(row["e2e_ms"], (visible - audio_end) * 1000.0, delta=1e-6)
+            self.assertAlmostEqual(
+                row["e2e_ms"], row["asr_ms"] + row["mt_ms"] + row["display_ms"], delta=1e-6
+            )
+
+    def test_virtual_clock_reports_its_own_resolution(self) -> None:
+        report = bench.run_bench(make_config(duration_s=0.3), clock=bench.VirtualClock())
+        clock = report["provenance"]["clock"]
+        self.assertEqual(clock["name"], "virtual")
+        self.assertEqual(clock["declared_resolution_ms"], 0.0)
+        self.assertFalse(clock["precision_limited"])
+
+
+class RealClockTests(unittest.TestCase):
+    """Wall-clock smoke: only ordering and the e2e identity, never a magnitude."""
+
+    def test_invariants_only(self) -> None:
+        report = bench.run_bench(
+            make_config(duration_s=0.6, asr_latency_ms=5.0, mt_latency_ms=5.0, display_tick_ms=50)
+        )
+        for row in report["runs"][0]["sentences"]:
             self.assertGreaterEqual(row["asr_final_ms"], row["audio_end_ms"])
             self.assertGreaterEqual(row["mt_done_ms"], row["asr_final_ms"])
             self.assertGreaterEqual(row["visible_ms"], row["mt_done_ms"])
-            self.assertAlmostEqual(row["e2e_ms"], row["asr_ms"] + row["mt_ms"] + row["display_ms"], delta=0.01)
-            self.assertGreaterEqual(row["asr_ms"], 19.0)  # configured 20 ms, wall clock cannot be faster than 19
-            self.assertGreaterEqual(row["mt_ms"], 14.0)
-            # A render can never be earlier than the next display tick.
+            self.assertGreaterEqual(row["asr_ms"], 0.0)
+            self.assertGreaterEqual(row["mt_ms"], 0.0)
             self.assertGreaterEqual(row["display_ms"], 0.0)
-            self.assertLess(row["display_ms"], 100 + 150)
+            self.assertAlmostEqual(
+                row["e2e_ms"], row["asr_ms"] + row["mt_ms"] + row["display_ms"], delta=0.01
+            )
 
+    def test_report_records_clock_and_measured_resolution(self) -> None:
+        report = bench.run_bench(make_config(duration_s=0.3))
+        clock = report["provenance"]["clock"]
+        self.assertEqual(clock["name"], "time.perf_counter")
+        self.assertIsNotNone(clock["declared_resolution_ms"])
+        self.assertIsNotNone(clock["measured_min_increment_ms"])
+        self.assertGreaterEqual(clock["measured_min_increment_ms"], 0.0)
+        self.assertIn("resolution", clock["note"])
+        self.assertFalse(clock["precision_limited"])
+
+
+class CoarseClockTests(unittest.TestCase):
+    """Regression for run 47411066227: the harness must survive a 15.6 ms clock."""
+
+    def test_quantised_clock_keeps_numbers_valid(self) -> None:
+        clock = bench.CoarseClock(15.6)
+        report = bench.run_bench(
+            make_config(duration_s=0.6, asr_latency_ms=20.0, mt_latency_ms=20.0, display_tick_ms=50),
+            clock=clock,
+        )
+        rows = report["runs"][0]["sentences"]
+        self.assertTrue(rows)
+        for row in rows:
+            for key in ("asr_ms", "mt_ms", "display_ms", "e2e_ms"):
+                self.assertIsNotNone(row[key], key)
+                self.assertGreaterEqual(row[key], 0.0, f"{key} must not go negative on a coarse clock")
+            self.assertGreaterEqual(row["asr_final_ms"], row["audio_end_ms"])
+            self.assertGreaterEqual(row["mt_done_ms"], row["asr_final_ms"])
+            self.assertGreaterEqual(row["visible_ms"], row["mt_done_ms"])
+            self.assertAlmostEqual(
+                row["e2e_ms"], row["asr_ms"] + row["mt_ms"] + row["display_ms"], delta=0.01
+            )
+        clock_info = report["provenance"]["clock"]
+        self.assertEqual(clock_info["name"], "coarse")
+        self.assertAlmostEqual(clock_info["declared_resolution_ms"], 15.6, delta=1e-9)
+        self.assertTrue(clock_info["precision_limited"])
+        measured = clock_info["measured_min_increment_ms"]
+        self.assertTrue(measured is None or measured >= 15.0)
+
+
+class FakeRunTests(unittest.TestCase):
     def test_report_schema_and_provenance(self) -> None:
         report = bench.run_bench(make_config())
         self.assertEqual(report["schema"], bench.SCHEMA)
         self.assertIn("fake", report["provenance"]["backends"])
         self.assertIn("NOT", report["provenance"]["valid_for"])
         self.assertTrue(report["semantics"]["e2e_ms"])
+        self.assertTrue(report["semantics"]["clock_resolution"])
         self.assertEqual(report["config"]["sentences_per_run"], 3)
         self.assertEqual(report["config"]["injected_frames_per_run"], 9)
         self.assertEqual(report["summary"]["metrics"]["e2e_ms"]["count"], 3)
